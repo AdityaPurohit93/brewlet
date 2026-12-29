@@ -2,6 +2,8 @@ package provisioner
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -91,6 +93,37 @@ func configuredRuntime(original []byte) ([]byte, error) {
 		mapAt(mapAt(plugins, legacyCRIPlugin), "containerd")["discard_unpacked_layers"] = false
 	}
 	return toml.Marshal(config)
+}
+
+// runtimeDropIn returns only Brewlet's additions, for hosts that merge drop-ins
+// into a generated config. base supplies the runc options to copy and must import
+// path, because activation would otherwise restart the host for nothing.
+func runtimeDropIn(base []byte, path string) ([]byte, error) {
+	full, err := configuredRuntime(base)
+	if err != nil {
+		return nil, err
+	}
+	var config map[string]any
+	if err := toml.Unmarshal(full, &config); err != nil {
+		return nil, err
+	}
+	version, _ := config["version"].(int64)
+	if version != 3 {
+		return nil, fmt.Errorf("k3s containerd config version 3 required, got %d", version)
+	}
+	imports, _ := config["imports"].([]any)
+	if !slices.ContainsFunc(imports, func(v any) bool {
+		pattern, _ := v.(string)
+		matched, _ := filepath.Match(pattern, path)
+		return matched
+	}) {
+		return nil, fmt.Errorf("k3s containerd config does not import %s", path)
+	}
+	return toml.Marshal(map[string]any{"version": version, "plugins": map[string]any{
+		splitCRIPlugin: map[string]any{"containerd": map[string]any{"runtimes": map[string]any{
+			"brewlet": configAt(config, "plugins", splitCRIPlugin, "containerd", "runtimes")["brewlet"]}}},
+		splitImagePlugin: map[string]any{"discard_unpacked_layers": false},
+	}})
 }
 
 func configAt(parent map[string]any, keys ...string) map[string]any {

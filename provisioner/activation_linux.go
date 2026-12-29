@@ -36,6 +36,7 @@ type activationRecord struct {
 // The worker's exclusive writer lock must cover Ensure and Restore.
 type HostActivation struct {
 	HostRoot         string
+	Layout           node.HostLayout
 	InventoryRoot    string
 	SourceBinary     string
 	ProfileUID       string
@@ -47,7 +48,78 @@ type HostActivation struct {
 
 func (a HostActivation) journal() string { return filepath.Join(a.InventoryRoot, ".host") }
 func (a HostActivation) config() string {
-	return filepath.Join(a.HostRoot, "etc/containerd/config.toml")
+	return filepath.Join(a.HostRoot, a.Layout.Managed)
+}
+
+// service returns the active systemd unit that runs containerd on this host.
+func (a HostActivation) service(ctx context.Context) (string, error) {
+	var last error
+	for _, unit := range a.Layout.Services {
+		if last = a.host(ctx, "systemctl", "is-active", "--quiet", unit); last == nil {
+			return unit, nil
+		}
+	}
+	if a.Layout.RestartsKubelet() {
+		last = fmt.Errorf("%w: %w", errHostRestarting, last)
+	}
+	return "", last
+}
+
+const emptyDropIn = "version = 3\n"
+
+// ensureDropIn creates the empty drop-in that the activation journal then treats
+// as the original config, so Restore returns k3s to its own generated config.
+// Hosts that cannot use a drop-in are refused before anything is written.
+func (a HostActivation) ensureDropIn(policy string) error {
+	if !a.Layout.UsesDropIn() {
+		return nil
+	}
+	if policy != "validated" {
+		return fmt.Errorf("the %s containerd layout requires containerdRestart: validated", a.Layout.Name)
+	}
+	if _, err := a.desiredConfig(nil); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(a.config()); !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(a.config()), 0755); err != nil {
+		return err
+	}
+	return writeDurable(a.config(), []byte(emptyDropIn), 0644)
+}
+
+// removeDropIn deletes a drop-in that holds nothing but the placeholder.
+func (a HostActivation) removeDropIn() error {
+	if !a.Layout.UsesDropIn() {
+		return nil
+	}
+	b, err := os.ReadFile(a.config())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || string(b) != emptyDropIn {
+		return err
+	}
+	if err := os.Remove(a.config()); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(a.config()))
+}
+
+func (a HostActivation) desiredConfig(original []byte) ([]byte, error) {
+	if !a.Layout.UsesDropIn() {
+		return configuredRuntime(original)
+	}
+	path := filepath.Join(a.HostRoot, a.Layout.Config)
+	if err := trustedFile(path); err != nil {
+		return nil, err
+	}
+	base, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return runtimeDropIn(base, a.Layout.Managed)
 }
 func (a HostActivation) binary() string {
 	return filepath.Join(a.HostRoot, "usr/local/bin/containerd-shim-brewlet-v2")
@@ -78,7 +150,7 @@ func (a HostActivation) checkCRI(ctx context.Context, verbose, waitForReady bool
 	if a.runCRI != nil {
 		return a.runCRI(ctx, verbose)
 	}
-	_, err := hostCRIStatus(ctx, a.HostRoot, verbose, waitForReady)
+	_, err := hostCRIStatus(ctx, a.HostRoot, a.Layout, verbose, waitForReady)
 	return err
 }
 
@@ -86,15 +158,22 @@ func (a HostActivation) validateHostBaseline(ctx context.Context, restarted bool
 	if a.validateBaseline != nil {
 		return a.validateBaseline(ctx, restarted)
 	}
-	return (HostBaseline{HostRoot: a.HostRoot}).validate(ctx, restarted)
+	return (HostBaseline{HostRoot: a.HostRoot, Layout: a.Layout}).validate(ctx, restarted)
 }
 
 // restartContainerd clears systemd's start rate limit first so back-to-back
 // activation and rollback restarts cannot leave containerd in start-limit-hit.
 func (a HostActivation) restartContainerd(ctx context.Context) error {
-	_ = a.host(ctx, "systemctl", "reset-failed", "containerd")
-	if err := a.host(ctx, "systemctl", "restart", "containerd"); err != nil {
-		return fmt.Errorf("restarting containerd: %w", err)
+	unit := a.Layout.Services[0]
+	if len(a.Layout.Services) > 1 {
+		var err error
+		if unit, err = a.service(ctx); err != nil {
+			return fmt.Errorf("no active containerd service: %w", err)
+		}
+	}
+	_ = a.host(ctx, "systemctl", "reset-failed", unit)
+	if err := a.host(ctx, "systemctl", "restart", unit); err != nil {
+		return fmt.Errorf("restarting %s: %w", unit, err)
 	}
 	return nil
 }
@@ -225,6 +304,9 @@ func (a HostActivation) prepare(ctx context.Context, policy string, fence func(c
 	} else if err != nil && !os.IsNotExist(err) {
 		return record, err
 	}
+	if err := a.ensureDropIn(policy); err != nil {
+		return record, err
+	}
 	if err := trustedFile(a.config()); err != nil {
 		return record, err
 	}
@@ -242,7 +324,7 @@ func (a HostActivation) prepare(ctx context.Context, policy string, fence func(c
 	}
 	desired := original
 	if policy == "validated" {
-		desired, err = configuredRuntime(original)
+		desired, err = a.desiredConfig(original)
 	} else {
 		err = validatePackedLayerConfig(original)
 	}
@@ -315,10 +397,11 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 	if err := fence(ctx); err != nil {
 		return err
 	}
-	for _, command := range [][]string{{"containerd", "--version"}, {"systemctl", "is-active", "--quiet", "containerd"}} {
-		if err := a.host(ctx, command...); err != nil {
-			return fmt.Errorf("host activation prerequisite missing: %w", err)
-		}
+	if err := a.host(ctx, a.Layout.ConfigDump[0], "--version"); err != nil {
+		return fmt.Errorf("host activation prerequisite missing: %w", err)
+	}
+	if _, err := a.service(ctx); err != nil {
+		return fmt.Errorf("host activation prerequisite missing: %w", err)
 	}
 	if err := a.checkCRI(ctx, false, false); err != nil {
 		return fmt.Errorf("host activation prerequisite missing: %w", err)
@@ -421,7 +504,7 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 		if err := fence(ctx); err != nil {
 			return err
 		}
-		if err := a.host(ctx, "containerd", "config", "dump"); err != nil {
+		if err := a.host(ctx, a.Layout.ConfigDump...); err != nil {
 			return err
 		}
 		restart := record.RestartPending ||
@@ -470,9 +553,10 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 			restore = func() error { return a.restorePrevious(ctx, record, fence) }
 		}
 		if restoreErr := restore(); restoreErr != nil {
-			return fmt.Errorf("activation: %v; rollback blocked: %w", err, restoreErr)
+			return fmt.Errorf("activation: %v; rollback blocked: %v", err, restoreErr)
 		}
-		return fmt.Errorf("activation rolled back: %w", err)
+		// Not wrapped: the handler is gone, so a restarting host must not stay advertised.
+		return fmt.Errorf("activation rolled back: %v", err)
 	}
 	if sourceHash != record.DesiredBinary {
 		return a.Ensure(ctx, policy, fence)
@@ -526,7 +610,7 @@ func (a HostActivation) Restore(ctx context.Context, fence func(context.Context)
 	}
 	record, err := a.load()
 	if os.IsNotExist(err) {
-		return nil
+		return a.removeDropIn()
 	}
 	if err != nil {
 		return err
@@ -580,7 +664,7 @@ func (a HostActivation) Restore(ctx context.Context, fence func(context.Context)
 		if err := a.restartContainerd(ctx); err != nil {
 			return err
 		}
-		if err := a.host(ctx, "systemctl", "is-active", "--quiet", "containerd"); err != nil {
+		if _, err := a.service(ctx); err != nil {
 			return err
 		}
 		if err := a.checkCRI(ctx, true, true); err != nil {
@@ -608,10 +692,8 @@ func (a HostActivation) Restore(ctx context.Context, fence func(context.Context)
 	if err := os.Rename(a.journal(), archive); err != nil {
 		return err
 	}
-	d, err := os.Open(a.InventoryRoot)
-	if err != nil {
+	if err := syncDir(a.InventoryRoot); err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return a.removeDropIn()
 }

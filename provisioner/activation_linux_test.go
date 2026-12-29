@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/microsoft/brewlet/pkg/node"
 )
 
 func TestConfigureContainerdVersions(t *testing.T) {
@@ -58,7 +60,7 @@ func activationFixture(t *testing.T) (HostActivation, []byte, *[]string) {
 		t.Fatal(err)
 	}
 	var calls []string
-	a := HostActivation{HostRoot: filepath.Join(dir, "host"), InventoryRoot: filepath.Join(dir, "runtimes"), SourceBinary: source, ProfileUID: "profile-one", NodeUID: "node-one", runHost: func(_ context.Context, args ...string) error {
+	a := HostActivation{HostRoot: filepath.Join(dir, "host"), Layout: node.StandardLayout, InventoryRoot: filepath.Join(dir, "runtimes"), SourceBinary: source, ProfileUID: "profile-one", NodeUID: "node-one", runHost: func(_ context.Context, args ...string) error {
 		calls = append(calls, strings.Join(args, " "))
 		return nil
 	}, runCRI: func(context.Context, bool) error { return nil }, validateBaseline: func(context.Context, bool) error { return nil }}
