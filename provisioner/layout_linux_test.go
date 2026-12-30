@@ -178,3 +178,82 @@ func TestK3sRefusesRestartPolicyNoneAfterActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestK3sActivationRefusesHandlerFromAnotherDropIn(t *testing.T) {
+	a, _, calls := activationFixture(t)
+	writeK3sConfig(t, a.HostRoot, k3sConfig)
+	a.Layout = node.K3sLayout
+	merged := k3sConfig
+	a.dumpConfig = func(context.Context) ([]byte, error) { return []byte(merged), nil }
+	fence := func(context.Context) error { return nil }
+	handler := "[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.brewlet]\nruntime_type = 'other'\n"
+	merged += handler
+	err := a.Ensure(context.Background(), "validated", fence)
+	if err == nil || !strings.Contains(err.Error(), "unmanaged brewlet handler") {
+		t.Fatalf("imported handler accepted: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Dir(a.config())); !os.IsNotExist(err) {
+		t.Fatal("drop-in directory was created", err)
+	}
+	if got := strings.Join(*calls, "\n"); strings.Contains(got, "restart") {
+		t.Fatalf("k3s was restarted:\n%s", got)
+	}
+	merged = k3sConfig
+	if err := a.Ensure(context.Background(), "validated", fence); err != nil {
+		t.Fatal(err)
+	}
+	// The merged config now includes Brewlet's own handler.
+	merged += handler
+	if err := a.Ensure(context.Background(), "validated", fence); err != nil {
+		t.Fatal("owned handler refused", err)
+	}
+}
+
+func TestK3sRecoversInterruptedActivationWithInactiveUnit(t *testing.T) {
+	a, _, _ := activationFixture(t)
+	writeK3sConfig(t, a.HostRoot, k3sConfig)
+	a.Layout = node.K3sLayout
+	active, canStart, restarts := true, false, 0
+	a.runHost = func(_ context.Context, args ...string) error {
+		if args[0] != "systemctl" {
+			return nil
+		}
+		if args[len(args)-1] != "k3s-agent" {
+			return errors.New("inactive unit")
+		}
+		switch args[1] {
+		case "is-active":
+			if !active {
+				return errors.New("inactive unit")
+			}
+		case "restart":
+			restarts++
+			if active = canStart; !active {
+				return errors.New("start failed")
+			}
+		}
+		return nil
+	}
+	a.runCRI = func(context.Context, bool) error {
+		if !active {
+			return errors.New("CRI unavailable")
+		}
+		return nil
+	}
+	fence := func(context.Context) error { return nil }
+	if err := a.Ensure(context.Background(), "validated", fence); err == nil || !strings.Contains(err.Error(), "rollback blocked") {
+		t.Fatalf("activation was not interrupted: %v", err)
+	}
+	canStart = true
+	if err := a.Ensure(context.Background(), "validated", fence); err != nil || !active {
+		t.Fatalf("node left offline: active = %v, %v", active, err)
+	}
+	if record, err := a.load(); err != nil || record.Phase != "Committed" {
+		t.Fatalf("activation not committed: %+v, %v", record, err)
+	}
+	// Brewlet did not stop this unit, so it must not start it.
+	active, restarts = false, 0
+	if err := a.Ensure(context.Background(), "validated", fence); !errors.Is(err, errHostRestarting) || restarts != 0 {
+		t.Fatalf("committed activation restarted k3s %d times: %v", restarts, err)
+	}
+}

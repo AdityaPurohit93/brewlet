@@ -53,6 +53,19 @@ func splitImageConfig(config map[string]any, plugin string) bool {
 	return version != 2 || plugin == splitCRIPlugin && configAt(config, "plugins", splitImagePlugin) != nil
 }
 
+func refuseUnmanagedHandler(data []byte) error {
+	var config map[string]any
+	if err := toml.Unmarshal(data, &config); err != nil {
+		return err
+	}
+	for _, name := range []string{legacyCRIPlugin, splitCRIPlugin} {
+		if _, exists := configAt(config, "plugins", name, "containerd", "runtimes")["brewlet"]; exists {
+			return fmt.Errorf("unmanaged brewlet handler cannot be adopted")
+		}
+	}
+	return nil
+}
+
 func configuredRuntime(original []byte) ([]byte, error) {
 	var config map[string]any
 	if err := toml.Unmarshal(original, &config); err != nil {
@@ -62,10 +75,8 @@ func configuredRuntime(original []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{legacyCRIPlugin, splitCRIPlugin} {
-		if _, exists := configAt(config, "plugins", name, "containerd", "runtimes")["brewlet"]; exists {
-			return nil, fmt.Errorf("unmanaged brewlet handler cannot be adopted")
-		}
+	if err := refuseUnmanagedHandler(original); err != nil {
+		return nil, err
 	}
 	useSplitImages := splitImageConfig(config, plugin)
 	plugins := mapAt(config, "plugins")

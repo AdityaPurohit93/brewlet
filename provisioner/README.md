@@ -119,6 +119,10 @@ in k3s in place of the default paths below. One release uses one layout.
   briefly interrupts the Kubernetes API. Workers activate nodes in parallel, so
   with several servers use one `NodeProfile` per server and wait for each to be
   `Ready`; restarting them together can lose etcd quorum.
+* Removing a profile restarts k3s too, and `helm uninstall` removes all profiles
+  at once. With several servers, first delete the profiles one at a time and wait
+  for each to be gone and its server `Ready`. Do not change the worker image on
+  several servers in place: a failed shim update also restarts k3s.
 * That unit also runs the kubelet, which re-admits every Pod when it returns. A
   node therefore keeps its readiness label for about two minutes while the unit
   is down, so that running workloads are not rejected.

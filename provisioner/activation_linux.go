@@ -46,6 +46,7 @@ type HostActivation struct {
 	runHost          func(context.Context, ...string) error
 	runCRI           func(context.Context, bool) error
 	validateBaseline func(context.Context, bool) error
+	dumpConfig       func(context.Context) ([]byte, error)
 }
 
 func (a HostActivation) journal() string { return filepath.Join(a.InventoryRoot, ".host") }
@@ -72,11 +73,19 @@ const emptyDropIn = "version = 3\n"
 // ensureDropIn creates the empty drop-in that the activation journal then treats
 // as the original config, so Restore returns k3s to its own generated config.
 // Hosts that cannot use a drop-in are refused before anything is written.
-func (a HostActivation) ensureDropIn() error {
+func (a HostActivation) ensureDropIn(ctx context.Context) error {
 	if !a.Layout.UsesDropIn() {
 		return nil
 	}
 	if _, err := a.desiredConfig(nil); err != nil {
+		return err
+	}
+	// Another imported drop-in may define the handler that this one would override.
+	merged, err := a.effectiveConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if err := refuseUnmanagedHandler(merged); err != nil {
 		return err
 	}
 	if err := trustedFile(a.config()); err == nil {
@@ -164,6 +173,19 @@ func (a HostActivation) validateHostBaseline(ctx context.Context, restarted bool
 		return a.validateBaseline(ctx, restarted)
 	}
 	return (HostBaseline{HostRoot: a.HostRoot, Layout: a.Layout}).validate(ctx, restarted)
+}
+
+func (a HostActivation) effectiveConfig(ctx context.Context) ([]byte, error) {
+	if a.dumpConfig != nil {
+		return a.dumpConfig(ctx)
+	}
+	return (HostBaseline{HostRoot: a.HostRoot, Layout: a.Layout}).effectiveConfig(ctx)
+}
+
+// interrupted reports whether an unfinished activation may have left the
+// recorded unit inactive. Only then may Ensure start a unit that is down.
+func (a HostActivation) interrupted(record activationRecord) bool {
+	return a.Layout.RestartsKubelet() && record.Phase == "Applied" && slices.Contains(a.Layout.Services, record.Service)
 }
 
 // restartContainerd clears systemd's start rate limit first so back-to-back
@@ -314,7 +336,7 @@ func (a HostActivation) prepare(ctx context.Context, policy string, fence func(c
 	} else if err != nil && !os.IsNotExist(err) {
 		return record, err
 	}
-	if err := a.ensureDropIn(); err != nil {
+	if err := a.ensureDropIn(ctx); err != nil {
 		return record, err
 	}
 	if err := trustedFile(a.config()); err != nil {
@@ -413,19 +435,25 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 	if err := a.host(ctx, a.Layout.ConfigDump[0], "--version"); err != nil {
 		return fmt.Errorf("host activation prerequisite missing: %w", err)
 	}
-	service, err := a.service(ctx)
-	if err != nil {
-		return fmt.Errorf("host activation prerequisite missing: %w", err)
-	}
-	if err := a.checkCRI(ctx, false, false); err != nil {
-		return fmt.Errorf("host activation prerequisite missing: %w", err)
-	}
 	record, err := a.load()
-	if os.IsNotExist(err) {
-		record, err = a.prepare(ctx, policy, fence)
+	fresh := os.IsNotExist(err)
+	if err != nil && !fresh {
+		return err
+	}
+	service, err := a.service(ctx)
+	if err == nil {
+		err = a.checkCRI(ctx, false, false)
 	}
 	if err != nil {
-		return err
+		if !a.interrupted(record) {
+			return fmt.Errorf("host activation prerequisite missing: %w", err)
+		}
+		service = record.Service
+	}
+	if fresh {
+		if record, err = a.prepare(ctx, policy, fence); err != nil {
+			return err
+		}
 	}
 	sourceHash, err := fileHash(a.SourceBinary)
 	if err != nil {
