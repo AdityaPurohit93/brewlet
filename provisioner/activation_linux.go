@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/microsoft/brewlet/pkg/node"
@@ -29,6 +30,7 @@ type activationRecord struct {
 	RestartRequired    bool   `json:"restartRequired"`
 	RestartPending     bool   `json:"restartPending,omitempty"`
 	ConfigChanged      bool   `json:"configChanged"`
+	Service            string `json:"service,omitempty"`
 	Phase              string `json:"phase"`
 }
 
@@ -70,17 +72,20 @@ const emptyDropIn = "version = 3\n"
 // ensureDropIn creates the empty drop-in that the activation journal then treats
 // as the original config, so Restore returns k3s to its own generated config.
 // Hosts that cannot use a drop-in are refused before anything is written.
-func (a HostActivation) ensureDropIn(policy string) error {
+func (a HostActivation) ensureDropIn() error {
 	if !a.Layout.UsesDropIn() {
 		return nil
-	}
-	if policy != "validated" {
-		return fmt.Errorf("the %s containerd layout requires containerdRestart: validated", a.Layout.Name)
 	}
 	if _, err := a.desiredConfig(nil); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(a.config()); !os.IsNotExist(err) {
+	if err := trustedFile(a.config()); err == nil {
+		b, err := os.ReadFile(a.config())
+		if err == nil && string(b) != emptyDropIn {
+			err = fmt.Errorf("unmanaged containerd drop-in %s cannot be adopted", a.Layout.Managed)
+		}
+		return err
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(a.config()), 0755); err != nil {
@@ -163,13 +168,18 @@ func (a HostActivation) validateHostBaseline(ctx context.Context, restarted bool
 
 // restartContainerd clears systemd's start rate limit first so back-to-back
 // activation and rollback restarts cannot leave containerd in start-limit-hit.
-func (a HostActivation) restartContainerd(ctx context.Context) error {
+// recorded names the journaled unit, which a failed restart may leave inactive.
+func (a HostActivation) restartContainerd(ctx context.Context, recorded string) error {
 	unit := a.Layout.Services[0]
 	if len(a.Layout.Services) > 1 {
-		var err error
-		if unit, err = a.service(ctx); err != nil {
-			return fmt.Errorf("no active containerd service: %w", err)
+		active, err := a.service(ctx)
+		if err != nil {
+			if !slices.Contains(a.Layout.Services, recorded) {
+				return fmt.Errorf("no active containerd service: %w", err)
+			}
+			active = recorded
 		}
+		unit = active
 	}
 	_ = a.host(ctx, "systemctl", "reset-failed", unit)
 	if err := a.host(ctx, "systemctl", "restart", unit); err != nil {
@@ -304,7 +314,7 @@ func (a HostActivation) prepare(ctx context.Context, policy string, fence func(c
 	} else if err != nil && !os.IsNotExist(err) {
 		return record, err
 	}
-	if err := a.ensureDropIn(policy); err != nil {
+	if err := a.ensureDropIn(); err != nil {
 		return record, err
 	}
 	if err := trustedFile(a.config()); err != nil {
@@ -394,13 +404,17 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 	if policy != "validated" && policy != "none" {
 		return fmt.Errorf("unsupported containerd restart policy")
 	}
+	if policy == "none" && a.Layout.UsesDropIn() {
+		return fmt.Errorf("the %s containerd layout requires containerdRestart: validated", a.Layout.Name)
+	}
 	if err := fence(ctx); err != nil {
 		return err
 	}
 	if err := a.host(ctx, a.Layout.ConfigDump[0], "--version"); err != nil {
 		return fmt.Errorf("host activation prerequisite missing: %w", err)
 	}
-	if _, err := a.service(ctx); err != nil {
+	service, err := a.service(ctx)
+	if err != nil {
 		return fmt.Errorf("host activation prerequisite missing: %w", err)
 	}
 	if err := a.checkCRI(ctx, false, false); err != nil {
@@ -485,6 +499,7 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 			record.RestartPending = true
 		}
 	}
+	record.Service = service
 	record.Phase = "Applied"
 	if err := fence(ctx); err != nil {
 		return err
@@ -523,7 +538,7 @@ func (a HostActivation) Ensure(ctx context.Context, policy string, fence func(co
 			if err := fence(ctx); err != nil {
 				return err
 			}
-			if err := a.restartContainerd(ctx); err != nil {
+			if err := a.restartContainerd(ctx, record.Service); err != nil {
 				return err
 			}
 		}
@@ -583,7 +598,7 @@ func (a HostActivation) restorePrevious(ctx context.Context, record activationRe
 		if err := a.save(record); err != nil {
 			return err
 		}
-		if err := a.restartContainerd(ctx); err != nil {
+		if err := a.restartContainerd(ctx, record.Service); err != nil {
 			return err
 		}
 	}
@@ -661,7 +676,7 @@ func (a HostActivation) Restore(ctx context.Context, fence func(context.Context)
 		if err := a.save(record); err != nil {
 			return err
 		}
-		if err := a.restartContainerd(ctx); err != nil {
+		if err := a.restartContainerd(ctx, record.Service); err != nil {
 			return err
 		}
 		if _, err := a.service(ctx); err != nil {

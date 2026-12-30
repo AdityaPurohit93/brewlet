@@ -100,3 +100,81 @@ func TestK3sActivationUsesDropInAndActiveServiceUnit(t *testing.T) {
 		})
 	}
 }
+
+func TestK3sActivationRefusesUnmanagedDropIn(t *testing.T) {
+	a, _, calls := activationFixture(t)
+	writeK3sConfig(t, a.HostRoot, k3sConfig)
+	a.Layout = node.K3sLayout
+	if err := os.MkdirAll(filepath.Dir(a.config()), 0755); err != nil {
+		t.Fatal(err)
+	}
+	unmanaged := "version = 3\noom_score = -999\n"
+	if err := os.WriteFile(a.config(), []byte(unmanaged), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err := a.Ensure(context.Background(), "validated", func(context.Context) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "cannot be adopted") {
+		t.Fatalf("unmanaged drop-in accepted: %v", err)
+	}
+	if b, err := os.ReadFile(a.config()); err != nil || string(b) != unmanaged {
+		t.Fatalf("unmanaged drop-in changed: %v\n%s", err, b)
+	}
+	if got := strings.Join(*calls, "\n"); strings.Contains(got, "restart") {
+		t.Fatalf("k3s was restarted:\n%s", got)
+	}
+}
+
+func TestK3sRollbackRestartsUnitLeftInactive(t *testing.T) {
+	a, _, _ := activationFixture(t)
+	writeK3sConfig(t, a.HostRoot, k3sConfig)
+	a.Layout = node.K3sLayout
+	active := true
+	var restarts []string
+	a.runHost = func(_ context.Context, args ...string) error {
+		if args[0] != "systemctl" {
+			return nil
+		}
+		unit := args[len(args)-1]
+		switch args[1] {
+		case "is-active":
+			if unit != "k3s-agent" || !active {
+				return errors.New("inactive unit")
+			}
+		case "restart":
+			restarts = append(restarts, unit)
+			b, err := os.ReadFile(a.config())
+			if err != nil {
+				return err
+			}
+			if active = string(b) == emptyDropIn; !active {
+				return errors.New("start failed")
+			}
+		}
+		return nil
+	}
+	if err := a.Ensure(context.Background(), "validated", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("failed activation was hidden")
+	}
+	if got := strings.Join(restarts, ","); !active || got != "k3s-agent,k3s-agent" {
+		t.Fatalf("node left offline: active = %v, restarts = %s", active, got)
+	}
+	if _, err := os.Lstat(a.config()); !os.IsNotExist(err) {
+		t.Fatal("drop-in left behind", err)
+	}
+}
+
+func TestK3sRefusesRestartPolicyNoneAfterActivation(t *testing.T) {
+	a, _, _ := activationFixture(t)
+	writeK3sConfig(t, a.HostRoot, k3sConfig)
+	a.Layout = node.K3sLayout
+	fence := func(context.Context) error { return nil }
+	if err := a.Ensure(context.Background(), "validated", fence); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Ensure(context.Background(), "none", fence); err == nil || !strings.Contains(err.Error(), "containerdRestart") {
+		t.Fatalf("unsupported policy accepted: %v", err)
+	}
+	if err := a.Ensure(context.Background(), "validated", fence); err != nil {
+		t.Fatal(err)
+	}
+}
